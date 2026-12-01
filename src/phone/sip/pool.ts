@@ -7,6 +7,7 @@ import {
 import {
   accountDisplayNumber,
   accountKey,
+  accountTransportKey,
   hasAccountCredential,
   normalizeAccountGroup,
   normalizeNumber,
@@ -18,6 +19,8 @@ import {
   type Transport,
 } from '../types'
 import { DemoPhone } from './demo'
+
+const CONNECT_CONCURRENCY = 6
 
 export interface AccountSlot {
   key: string
@@ -34,10 +37,52 @@ export interface PoolSnapshot {
 
 interface PoolEntry {
   key: string
+  transportKey: string
   account: Account
   status: Connection
   message: string
   transport: Transport
+}
+
+interface SharedTransport {
+  key: string
+  transport: Transport
+  members: Set<string>
+  status: Connection
+  message: string
+  refAccount: Account
+}
+
+function sameTransportCredential(a: Account, b: Account): boolean {
+  return (
+    a.server === b.server
+    && a.domain === b.domain
+    && a.username === b.username
+    && (a.authorizationUsername ?? '') === (b.authorizationUsername ?? '')
+    && (a.ha1 ?? '') === (b.ha1 ?? '')
+    && a.password === b.password
+    && (a.realm ?? '') === (b.realm ?? '')
+  )
+}
+
+function normalizePhoneMatch(value?: string): string {
+  return (value ?? '').trim().replace(/^\+/, '')
+}
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (!items.length) return
+  let next = 0
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const item = items[next++]
+      await worker(item)
+    }
+  })
+  await Promise.allSettled(runners)
 }
 
 export interface AccountPoolDeps {
@@ -50,6 +95,7 @@ const emptySnapshot: PoolSnapshot = { mode: 'demo', accounts: [], defaultKey: ''
 
 export class AccountPool {
   private entries = new Map<string, PoolEntry>()
+  private transports = new Map<string, SharedTransport>()
   private order: string[] = []
   private defaultKey = ''
   private mode: 'demo' | 'sip' = 'demo'
@@ -66,6 +112,7 @@ export class AccountPool {
 
   hydrateSaved(saved?: SavedAccounts): PoolSnapshot {
     const loaded = saved ?? loadAccounts(this.deps.storage)
+    this.transports.clear()
     if (!loaded.accounts.length) {
       this.mode = 'demo'
       this.entries.clear()
@@ -104,17 +151,116 @@ export class AccountPool {
     return snap
   }
 
-  private makeSipEntry(account: Account, key: string): PoolEntry {
-    const transport = this.deps.createSip(
-      event => this.handleSlotEvent(key, event),
-      () => this.activeCallKey !== null,
-    )
-    return {
-      key,
-      account,
+  private getOrCreateSharedTransport(account: Account, entryKey: string): SharedTransport {
+    const tKey = accountTransportKey(account)
+    const existing = this.transports.get(tKey)
+    if (existing) {
+      existing.members.add(entryKey)
+      existing.refAccount = account
+      return existing
+    }
+    const created: SharedTransport = {
+      key: tKey,
+      transport: this.deps.createSip(
+        event => this.handleTransportEvent(tKey, event),
+        () => this.activeCallKey !== null,
+      ),
+      members: new Set([entryKey]),
       status: 'offline',
       message: '',
-      transport,
+      refAccount: account,
+    }
+    this.transports.set(tKey, created)
+    return created
+  }
+
+  private makeSipEntry(account: Account, key: string): PoolEntry {
+    const shared = this.getOrCreateSharedTransport(account, key)
+    return {
+      key,
+      transportKey: shared.key,
+      account,
+      status: shared.status,
+      message: shared.message,
+      transport: shared.transport,
+    }
+  }
+
+  private resolveInboundMember(shared: SharedTransport, event: Extract<Event, { type: 'call' }>): string | null {
+    if (event.call.accountKey && shared.members.has(event.call.accountKey) && this.entries.has(event.call.accountKey)) {
+      return event.call.accountKey
+    }
+    const rawOwn = event.call.ownNumber?.trim()
+    if (rawOwn) {
+      const normalizedOwn = normalizePhoneMatch(rawOwn)
+      for (const memberKey of shared.members) {
+        const entry = this.entries.get(memberKey)
+        const num = entry?.account.phoneNumber?.trim()
+        if (!num) continue
+        if (num === rawOwn || normalizePhoneMatch(num) === normalizedOwn) {
+          return memberKey
+        }
+      }
+    }
+    for (const memberKey of shared.members) {
+      if (this.entries.has(memberKey)) return memberKey
+    }
+    return null
+  }
+
+  private handleTransportEvent(transportKey: string, event: Event) {
+    if (this.mode !== 'sip') return
+    const shared = this.transports.get(transportKey)
+    if (!shared) return
+
+    switch (event.type) {
+      case 'connection': {
+        shared.status = event.status
+        shared.message = event.message ?? ''
+        for (const memberKey of shared.members) {
+          const entry = this.entries.get(memberKey)
+          if (entry) {
+            entry.status = shared.status
+            entry.message = shared.message
+          }
+        }
+        this.emitAggregateConnection()
+        this.emitSnapshot()
+        return
+      }
+      case 'call': {
+        const matchedKey = this.resolveInboundMember(shared, event)
+        if (!matchedKey) return
+        if (this.activeCallKey && this.activeCallKey !== matchedKey) return
+        this.activeCallKey = matchedKey
+        this.onEvent({
+          type: 'call',
+          call: {
+            ...event.call,
+            accountKey: matchedKey,
+          },
+        })
+        return
+      }
+      case 'end': {
+        if (this.activeCallKey && shared.members.has(this.activeCallKey)) {
+          this.activeCallKey = null
+        }
+        this.onEvent(event)
+        return
+      }
+      case 'mute':
+      case 'hold':
+      case 'clear-history': {
+        if (this.activeCallKey && shared.members.has(this.activeCallKey)) {
+          this.onEvent(event)
+        }
+        return
+      }
+      case 'message': {
+        this.onEvent(event)
+        return
+      }
     }
   }
 
@@ -215,6 +361,7 @@ export class AccountPool {
     const demoAccount: Account = { mode: 'demo', server: '', domain: '', username: '', password: '' }
     this.demoEntry = {
       key: 'demo',
+      transportKey: 'demo',
       account: demoAccount,
       status: 'connecting',
       message: '',
@@ -243,23 +390,50 @@ export class AccountPool {
       accounts,
     )
     const incomingKeys = new Set(accounts.map(a => accountKey(a)))
-    const toConnect: PoolEntry[] = []
+    const transportsToConnect = new Map<string, SharedTransport>()
+    const disconnectedTransportKeys = new Set<string>()
 
     for (const acc of merged) {
       const k = accountKey(acc)
       const existing = this.entries.get(k)
       if (!existing) {
+        const prevShared = this.transports.get(accountTransportKey(acc))
+        const alreadyOnline = Boolean(
+          prevShared
+          && (prevShared.status === 'registered' || prevShared.status === 'connecting')
+          && sameTransportCredential(prevShared.refAccount, acc),
+        )
         const entry = this.makeSipEntry(acc, k)
         this.entries.set(k, entry)
         this.order.push(k)
-        toConnect.push(entry)
-      } else if (incomingKeys.has(k)) {
-        if (existing.status === 'registered' || existing.status === 'connecting') {
-          await existing.transport.disconnect().catch(() => {})
+        const shared = this.transports.get(entry.transportKey)!
+        if (!alreadyOnline) {
+          transportsToConnect.set(shared.key, shared)
         }
-        const refreshed = this.makeSipEntry(acc, k)
-        this.entries.set(k, refreshed)
-        toConnect.push(refreshed)
+      } else if (incomingKeys.has(k)) {
+        const tKey = existing.transportKey
+        const shared = this.transports.get(tKey)
+        const alreadyOnlineSameCred = Boolean(
+          shared
+          && (shared.status === 'registered' || shared.status === 'connecting')
+          && sameTransportCredential(shared.refAccount, acc)
+          && !transportsToConnect.has(tKey)
+          && !disconnectedTransportKeys.has(tKey),
+        )
+        if (!alreadyOnlineSameCred && shared && !disconnectedTransportKeys.has(tKey)) {
+          disconnectedTransportKeys.add(tKey)
+          if (shared.status === 'registered' || shared.status === 'connecting') {
+            await shared.transport.disconnect().catch(() => {})
+            shared.status = 'offline'
+            shared.message = ''
+          }
+        }
+        const entry = this.makeSipEntry(acc, k)
+        this.entries.set(k, entry)
+        const nextShared = this.transports.get(entry.transportKey)!
+        if (!alreadyOnlineSameCred) {
+          transportsToConnect.set(nextShared.key, nextShared)
+        }
       }
     }
 
@@ -270,16 +444,24 @@ export class AccountPool {
       this.defaultKey = accountKey(accounts[0])
     }
     this.persistSipAccounts()
+    for (const shared of transportsToConnect.values()) {
+      shared.status = 'connecting'
+      shared.message = ''
+      for (const memberKey of shared.members) {
+        const entry = this.entries.get(memberKey)
+        if (entry) {
+          entry.status = 'connecting'
+          entry.message = ''
+        }
+      }
+    }
     this.emitAggregateConnection()
     this.emitSnapshot()
 
-    await Promise.allSettled(toConnect.map(entry => {
-      entry.status = 'connecting'
-      entry.message = ''
-      this.emitAggregateConnection()
-      this.emitSnapshot()
-      return entry.transport.connect(entry.account)
-    }))
+    await runWithConcurrency([...transportsToConnect.values()], CONNECT_CONCURRENCY, async shared => {
+      if (this.generation !== current) return
+      await shared.transport.connect(shared.refAccount)
+    })
   }
 
   async configureAccount(account: Account) {
@@ -298,7 +480,20 @@ export class AccountPool {
         this.onEvent({ type: 'message', message: '该号码正在通话中，暂不能修改。' })
         return
       }
+      const shared = this.transports.get(existing.transportKey)
       await existing.transport.disconnect().catch(() => {})
+      if (shared) {
+        shared.status = 'offline'
+        shared.message = ''
+        shared.refAccount = sanitized
+        for (const memberKey of shared.members) {
+          const member = this.entries.get(memberKey)
+          if (member) {
+            member.status = 'offline'
+            member.message = ''
+          }
+        }
+      }
       existing.account = sanitized
       existing.status = 'offline'
       existing.message = ''
@@ -321,8 +516,22 @@ export class AccountPool {
       throw new Error('该号码未保存内存凭据，请编辑填写密码或重新导入 HA1 配网。')
     }
     this.mode = 'sip'
-    entry.status = 'connecting'
-    entry.message = ''
+    const shared = this.transports.get(entry.transportKey)
+    if (shared) {
+      shared.refAccount = entry.account
+      shared.status = 'connecting'
+      shared.message = ''
+      for (const memberKey of shared.members) {
+        const member = this.entries.get(memberKey)
+        if (member) {
+          member.status = 'connecting'
+          member.message = ''
+        }
+      }
+    } else {
+      entry.status = 'connecting'
+      entry.message = ''
+    }
     this.emitAggregateConnection()
     this.emitSnapshot()
     await entry.transport.connect(entry.account)
@@ -331,8 +540,22 @@ export class AccountPool {
   async disconnectAccount(key: string) {
     const entry = this.entries.get(key)
     if (!entry) return
+    const shared = this.transports.get(entry.transportKey)
     await entry.transport.disconnect().catch(() => {})
-    if (this.activeCallKey === key) {
+    if (shared) {
+      shared.status = 'offline'
+      shared.message = ''
+      for (const memberKey of shared.members) {
+        if (this.activeCallKey === memberKey) {
+          this.activeCallKey = null
+        }
+        const member = this.entries.get(memberKey)
+        if (member) {
+          member.status = 'offline'
+          member.message = ''
+        }
+      }
+    } else if (this.activeCallKey === key) {
       this.activeCallKey = null
     }
     entry.status = 'offline'
@@ -359,9 +582,15 @@ export class AccountPool {
   }
 
   private async disconnectAllSip() {
-    const targets = this.order.map(k => this.entries.get(k)).filter((e): e is PoolEntry => Boolean(e))
-    await Promise.allSettled(targets.map(e => e.transport.disconnect()))
-    for (const entry of targets) {
+    const uniqueTransports = [...this.transports.values()]
+    await Promise.allSettled(uniqueTransports.map(s => s.transport.disconnect()))
+    for (const shared of uniqueTransports) {
+      shared.status = 'offline'
+      shared.message = ''
+    }
+    for (const key of this.order) {
+      const entry = this.entries.get(key)
+      if (!entry) continue
       entry.status = 'offline'
       entry.message = ''
       entry.account = { ...entry.account, password: '', ha1: undefined }
@@ -376,7 +605,16 @@ export class AccountPool {
     }
     const entry = this.entries.get(key)
     if (!entry) return true
-    await entry.transport.disconnect().catch(() => {})
+    const shared = this.transports.get(entry.transportKey)
+    if (shared) {
+      shared.members.delete(key)
+      if (shared.members.size === 0) {
+        await shared.transport.disconnect().catch(() => {})
+        this.transports.delete(shared.key)
+      }
+    } else {
+      await entry.transport.disconnect().catch(() => {})
+    }
     this.entries.delete(key)
     this.order = this.order.filter(item => item !== key)
     if (this.defaultKey === key) {
@@ -436,7 +674,11 @@ export class AccountPool {
       this.onEvent({ type: 'message', message: '当前没有已注册的 SIP 号码可用于呼出。' })
       return
     }
-    await entry.transport.dial(normalized, { ownNumber: accountDisplayNumber(entry.account) })
+    await entry.transport.dial(normalized, {
+      ownNumber: accountDisplayNumber(entry.account),
+      fromNumber: entry.account.phoneNumber?.trim() || undefined,
+      accountKey: entry.key,
+    })
   }
 
   async answer() {

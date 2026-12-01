@@ -428,13 +428,15 @@ export class SipPhone implements Transport {
           const headerTransferReason = req?.getHeader?.('X-SimHub-Transfer-Reason')
           const headerGatewayCallId = req?.getHeader?.('X-SimHub-Call-Id')
           const toUser = req?.to?.uri?.user
-          const ownNumber = headerOwnNumber || account.phoneNumber || (toUser && toUser !== account.username ? toUser : undefined)
+          const ownNumber = headerOwnNumber
+            || (toUser && toUser !== account.username ? toUser : undefined)
+            || (!account.multiplex ? account.phoneNumber : undefined)
           this.attach(invitation, headerPeerNumber || invitation.remoteIdentity.uri.user || '未知来电', 'incoming', {
             sipCallId: req?.callId,
             gatewayCallId: headerGatewayCallId || undefined,
             lineId: headerLineId,
             ownNumber,
-            accountKey: accountKey(account),
+            accountKey: account.multiplex ? undefined : accountKey(account),
             transferSource: headerTransfer || undefined,
             transferReason: headerTransferReason || undefined,
           })
@@ -525,16 +527,22 @@ export class SipPhone implements Transport {
     this.emit({ type: 'connection', status: 'offline' })
   }
 
-  async dial(number: string, meta?: { lineId?: string; ownNumber?: string }) {
+  async dial(number: string, meta?: { lineId?: string; ownNumber?: string; fromNumber?: string; accountKey?: string }) {
     if (!this.ua || !this.account || this.session) return
     const uri = UserAgent.makeURI(`sip:${number}@${this.account.domain}`)
     if (!uri) return
-    const session = new Inviter(this.ua, uri, { sessionDescriptionHandlerOptions: { constraints: { audio: true, video: false } } })
+    const extraHeaders = this.account.multiplex && meta?.fromNumber
+      ? [`X-SimHub-From-Number: ${meta.fromNumber}`]
+      : undefined
+    const session = new Inviter(this.ua, uri, {
+      ...(extraHeaders ? { extraHeaders } : {}),
+      sessionDescriptionHandlerOptions: { constraints: { audio: true, video: false } },
+    })
     const sipCallId = (session.request as { callId?: string } | undefined)?.callId
     this.attach(session, number, 'outgoing', {
       ...meta,
       ownNumber: meta?.ownNumber ?? accountDisplayNumber(this.account),
-      accountKey: accountKey(this.account),
+      accountKey: meta?.accountKey ?? (!this.account.multiplex ? accountKey(this.account) : undefined),
       sipCallId,
     })
     try {

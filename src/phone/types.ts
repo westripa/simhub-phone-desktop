@@ -19,6 +19,7 @@ export interface Account {
   registrationExpiresSeconds?: number
   iceServers?: RTCIceServer[]
   remember?: boolean
+  multiplex?: boolean
 }
 
 export function accountDisplayNumber(account: Pick<Account, 'username' | 'phoneNumber'>): string {
@@ -31,9 +32,19 @@ export function normalizeAccountGroup(group?: string): string {
   return trimmed ? trimmed : DEFAULT_ACCOUNT_GROUP
 }
 
-export function accountKey(account: Pick<Account, 'mode' | 'username' | 'domain'>): string {
+export function accountTransportKey(account: Pick<Account, 'mode' | 'username' | 'domain'>): string {
   if (account.mode === 'demo') return 'demo'
   return `${account.username.trim()}@${account.domain.trim().toLowerCase()}`
+}
+
+export function accountKey(account: Pick<Account, 'mode' | 'username' | 'domain' | 'phoneNumber' | 'multiplex'>): string {
+  const base = accountTransportKey(account)
+  if (base === 'demo') return base
+  const num = account.phoneNumber?.trim()
+  if (account.multiplex && num) {
+    return `${base}#${num}`
+  }
+  return base
 }
 
 export const emptyAccount: Account = { mode: 'demo', server: '', domain: '', username: '', password: '' }
@@ -86,7 +97,7 @@ export type Event =
 export interface Transport {
   connect(account: Account): Promise<void>
   disconnect(): Promise<void>
-  dial(number: string, meta?: { lineId?: string; ownNumber?: string }): Promise<void>
+  dial(number: string, meta?: { lineId?: string; ownNumber?: string; fromNumber?: string; accountKey?: string }): Promise<void>
   answer(): Promise<void>
   hangup(): Promise<void>
   mute(muted: boolean): void

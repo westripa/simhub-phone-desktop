@@ -4,14 +4,30 @@ import { AccountPool, type PoolSnapshot } from './pool'
 
 class FakeMultiTransport implements Transport {
   static instances = new Map<string, FakeMultiTransport>()
+  static createdCount = 0
+  static activeConnects = 0
+  static maxInFlightConnects = 0
+  static connectDelayMs = 0
   connectCount = 0
   disconnectCount = 0
   dialed: { number: string; ownNumber?: string }[] = []
+  dialMetas: { ownNumber?: string; fromNumber?: string; accountKey?: string }[] = []
   account?: Account
-  constructor(private emit: Emit, private isBusy: () => boolean) {}
+  constructor(private emit: Emit, private isBusy: () => boolean) {
+    FakeMultiTransport.createdCount += 1
+  }
   async connect(account: Account) {
     this.account = account
     this.connectCount += 1
+    FakeMultiTransport.activeConnects += 1
+    FakeMultiTransport.maxInFlightConnects = Math.max(
+      FakeMultiTransport.maxInFlightConnects,
+      FakeMultiTransport.activeConnects,
+    )
+    if (FakeMultiTransport.connectDelayMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, FakeMultiTransport.connectDelayMs))
+    }
+    FakeMultiTransport.activeConnects -= 1
     FakeMultiTransport.instances.set(accountKey(account), this)
     this.emit({ type: 'connection', status: 'registered' })
   }
@@ -19,8 +35,9 @@ class FakeMultiTransport implements Transport {
     this.disconnectCount += 1
     this.emit({ type: 'connection', status: 'offline' })
   }
-  async dial(number: string, meta?: { lineId?: string; ownNumber?: string }) {
+  async dial(number: string, meta?: { lineId?: string; ownNumber?: string; fromNumber?: string; accountKey?: string }) {
     this.dialed.push({ number, ownNumber: meta?.ownNumber })
+    this.dialMetas.push({ ...meta })
     this.emit({
       type: 'call',
       call: {
@@ -30,6 +47,7 @@ class FakeMultiTransport implements Transport {
         phase: 'dialing',
         started: Date.now(),
         ownNumber: meta?.ownNumber,
+        accountKey: meta?.accountKey,
       },
     })
   }
@@ -48,7 +66,7 @@ class FakeMultiTransport implements Transport {
   canAcceptIncoming(): boolean {
     return !this.isBusy()
   }
-  triggerIncoming(peer: string) {
+  triggerIncoming(peer: string, ownNumber?: string) {
     if (this.isBusy()) return false
     this.emit({
       type: 'call',
@@ -58,7 +76,7 @@ class FakeMultiTransport implements Transport {
         direction: 'incoming',
         phase: 'incoming',
         started: Date.now(),
-        ownNumber: this.account?.username,
+        ownNumber: ownNumber ?? this.account?.username,
       },
     })
     return true
@@ -77,6 +95,10 @@ const makeAccount = (username: string, ha1 = '8a4f2c9012e34b567890abcdef123456')
 
 function setupPool() {
   FakeMultiTransport.instances.clear()
+  FakeMultiTransport.createdCount = 0
+  FakeMultiTransport.activeConnects = 0
+  FakeMultiTransport.maxInFlightConnects = 0
+  FakeMultiTransport.connectDelayMs = 0
   let state: PhoneState = initialState
   let snap: PoolSnapshot = { mode: 'demo', accounts: [], defaultKey: '' }
   const store = new Map<string, string>()
@@ -173,5 +195,52 @@ describe('多账号连接池与单路占麦互斥', () => {
     const t = FakeMultiTransport.instances.get('c_device_101@webrtc.local')!
     expect(t.dialed).toEqual([{ number: '9201', ownNumber: '+15550000101' }])
     expect(f.state().call?.ownNumber).toBe('+15550000101')
+  })
+
+  test('device 多路复用号码共享 1 条传输、按 ownNumber 路由来电且限制并发连接数 <= 6', async () => {
+    const f = setupPool()
+    const devA: Account = { ...makeAccount('d_dev01'), phoneNumber: '+15550001001', multiplex: true }
+    const devB: Account = { ...makeAccount('d_dev01'), phoneNumber: '+15550001002', multiplex: true }
+    await f.pool.upsertAndConnect([devA, devB])
+
+    expect(FakeMultiTransport.createdCount).toBe(1)
+    expect(f.snap().accounts).toHaveLength(2)
+    expect(f.snap().accounts.every(a => a.status === 'registered')).toBe(true)
+    expect(f.snap().accounts.map(a => a.key)).toEqual([
+      'd_dev01@webrtc.local#+15550001001',
+      'd_dev01@webrtc.local#+15550001002',
+    ])
+
+    const sharedTransport = [...FakeMultiTransport.instances.values()][0]
+    expect(sharedTransport.connectCount).toBe(1)
+
+    // Outbound on sibling B includes X-SimHub-From-Number candidate & sibling accountKey.
+    await f.pool.dial('9202', 'd_dev01@webrtc.local#+15550001002')
+    expect(sharedTransport.dialMetas[0]).toEqual({
+      ownNumber: '+15550001002',
+      fromNumber: '+15550001002',
+      accountKey: 'd_dev01@webrtc.local#+15550001002',
+    })
+    expect(f.state().call?.accountKey).toBe('d_dev01@webrtc.local#+15550001002')
+    await f.pool.hangup()
+
+    // Inbound call for 15550001002 (even without +) attributes to sibling B.
+    expect(sharedTransport.triggerIncoming('13800138001', '15550001002')).toBe(true)
+    expect(f.state().call?.accountKey).toBe('d_dev01@webrtc.local#+15550001002')
+    await f.pool.hangup()
+
+    // Removing sibling A keeps shared transport connected for sibling B; removing B disconnects it.
+    expect(await f.pool.removeAccount('d_dev01@webrtc.local#+15550001001')).toBe(true)
+    expect(sharedTransport.disconnectCount).toBe(0)
+    expect(await f.pool.removeAccount('d_dev01@webrtc.local#+15550001002')).toBe(true)
+    expect(sharedTransport.disconnectCount).toBe(1)
+
+    // Distinct transports connect with bounded concurrency <= 6.
+    const f2 = setupPool()
+    FakeMultiTransport.connectDelayMs = 15
+    const distinct = Array.from({ length: 12 }, (_, idx) => makeAccount(`c_batch_${idx + 1}`))
+    await f2.pool.upsertAndConnect(distinct)
+    expect(FakeMultiTransport.maxInFlightConnects).toBeGreaterThan(1)
+    expect(FakeMultiTransport.maxInFlightConnects).toBeLessThanOrEqual(6)
   })
 })

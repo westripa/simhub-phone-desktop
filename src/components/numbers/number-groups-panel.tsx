@@ -204,6 +204,7 @@ export function NumberGroupsPanel({
 }) {
   const [groupTab, setGroupTab] = useState<string>(ALL_GROUPS_TAB)
   const [query, setQuery] = useState('')
+  const [visibleLimit, setVisibleLimit] = useState(50)
 
   const groups = useMemo(() => {
     const counts = new Map<string, number>()
@@ -257,7 +258,10 @@ export function NumberGroupsPanel({
           <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
             <Tabs
               value={activeGroup}
-              onValueChange={next => runViewTransition(() => setGroupTab(String(next)), 'filter')}
+              onValueChange={next => runViewTransition(() => {
+                setVisibleLimit(50)
+                setGroupTab(String(next))
+              }, 'filter')}
             >
               <TabsList className="max-w-full flex-wrap" size="sm">
                 <TabsTab value={ALL_GROUPS_TAB}>全部 ({accounts.length})</TabsTab>
@@ -272,7 +276,10 @@ export function NumberGroupsPanel({
               <Input
                 size="sm"
                 value={query}
-                onChange={e => setQuery(e.target.value)}
+                onChange={e => {
+                  setVisibleLimit(50)
+                  setQuery(e.target.value)
+                }}
                 placeholder="筛选号码 / 备注 / 组…"
                 className="[&_input]:pl-7"
               />
@@ -308,7 +315,7 @@ export function NumberGroupsPanel({
           </Empty>
         ) : (
           <div className="grid gap-2.5">
-            {filtered.map(slot => (
+            {filtered.slice(0, visibleLimit).map(slot => (
               <NumberSlotCard
                 key={slot.key}
                 slot={slot}
@@ -323,6 +330,18 @@ export function NumberGroupsPanel({
                 onUpdateMeta={onUpdateMeta}
               />
             ))}
+            {filtered.length > visibleLimit && (
+              <div className="flex justify-center pt-1">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setVisibleLimit(prev => prev + 50)}
+                >
+                  显示更多（剩余 {filtered.length - visibleLimit} 个）
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </CardPanel>

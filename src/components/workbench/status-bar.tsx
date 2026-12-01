@@ -61,7 +61,7 @@ export function StatusBar({
             className="shrink-0 cursor-pointer rounded px-1.5 py-0.5 font-mono text-[11px] hover:bg-statusbar-foreground/15"
             title="查看版本与更新"
           >
-            {availableVersion ? `可更新 v${availableVersion}` : `v${appVersion || '0.2.0'}`}
+            {availableVersion ? `可更新 v${availableVersion}` : `v${appVersion || '0.2.1'}`}
           </button>
         </>
       )}

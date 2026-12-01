@@ -14,11 +14,11 @@ describe('标准 SIP 配网导入', () => {
       sip_username: '+15550000001',
       authorization_username: '+15550000001',
       ha1: '8a4f2c9012e34b567890abcdef123456',
-      domain: '198.51.100.10',
-      realm: '198.51.100.10',
-      sip_proxy: '<sip:198.51.100.10:5061;transport=tls>',
+      domain: '192.168.0.122',
+      realm: '192.168.0.122',
+      sip_proxy: '<sip:192.168.0.122:5061;transport=tls>',
       transport: 'tls',
-      websocket_url: 'wss://198.51.100.10:8465/sip',
+      websocket_url: 'wss://192.168.0.122:8465/sip',
       registration_expires_seconds: 300,
       accounts: [
         {
@@ -26,36 +26,36 @@ describe('标准 SIP 配网导入', () => {
           sip_username: '+15550000001',
           authorization_username: '+15550000001',
           ha1: '8a4f2c9012e34b567890abcdef123456',
-          domain: '198.51.100.10',
-          realm: '198.51.100.10',
+          domain: '192.168.0.122',
+          realm: '192.168.0.122',
         },
         {
           slot: 1,
           sip_username: 'c2_15550000002',
           authorization_username: 'c2_15550000002',
           ha1: '11112222333344445555666677778888',
-          domain: '198.51.100.10',
-          realm: '198.51.100.10',
+          domain: '192.168.0.122',
+          realm: '192.168.0.122',
         },
       ],
     })
 
     const res = parseProvisioningPayload(json)
-    expect(res.websocketUrl).toBe('wss://198.51.100.10:8465/sip')
+    expect(res.websocketUrl).toBe('wss://192.168.0.122:8465/sip')
     expect(res.registrationExpiresSeconds).toBe(300)
     expect(res.accounts).toEqual([
       {
         slot: 0,
         username: '+15550000001',
-        domain: '198.51.100.10',
-        realm: '198.51.100.10',
+        domain: '192.168.0.122',
+        realm: '192.168.0.122',
         ha1: '8a4f2c9012e34b567890abcdef123456',
       },
       {
         slot: 1,
         username: 'c2_15550000002',
-        domain: '198.51.100.10',
-        realm: '198.51.100.10',
+        domain: '192.168.0.122',
+        realm: '192.168.0.122',
         ha1: '11112222333344445555666677778888',
       },
     ])
@@ -108,8 +108,8 @@ domain=webrtc.local
 reg_proxy=<sip:webrtc.local:5061;transport=tls>
 reg_expires=300
 `
-    const res = parseProvisioningPayload(ini, 'https://198.51.100.10:8465/api/v1/provisioning/tok')
-    expect(res.websocketUrl).toBe('wss://198.51.100.10:8465/sip')
+    const res = parseProvisioningPayload(ini, 'https://192.168.0.122:8465/api/v1/provisioning/tok')
+    expect(res.websocketUrl).toBe('wss://192.168.0.122:8465/sip')
     expect(res.registrationExpiresSeconds).toBe(300)
     expect(res.accounts[0]).toEqual({
       slot: 0,
@@ -211,5 +211,68 @@ reg_identity="+15550000202" <sip:c_ini_1@webrtc.local>
     expect(resolved.result.accounts[0].phoneNumber).toBe('+15550000303')
     expect(resolved.failures).toHaveLength(1)
     expect(resolved.failures[0]).toContain('已过期')
+  })
+
+  test('支持 device 多路复用批配网去重与 410 PROVISIONING_CONSUMED 提示', async () => {
+    const devFetcher: Fetcher = async input => {
+      const url = String(input)
+      if (url.includes('p/consumed')) {
+        return new Response(JSON.stringify({ error: { code: 'PROVISIONING_CONSUMED' } }), { status: 410 })
+      }
+      if (url.includes('p/expired')) {
+        return new Response(JSON.stringify({ error: { code: 'PROVISIONING_EXPIRED' } }), { status: 410 })
+      }
+      if (url.includes('p/batch-1')) {
+        return new Response(JSON.stringify({
+          mode: 'device',
+          websocket_url: 'wss://example.invalid/sip',
+          accounts: [
+            {
+              slot: 0,
+              sip_username: 'd_dev001',
+              number: '+15550001001',
+              domain: 'example.invalid',
+              ha1: '0123456789abcdef0123456789abcdef',
+            },
+            {
+              slot: 1,
+              sip_username: 'd_dev001',
+              number: '+15550001002',
+              domain: 'example.invalid',
+              ha1: '0123456789abcdef0123456789abcdef',
+            },
+          ],
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        mode: 'device',
+        websocket_url: 'wss://example.invalid/sip',
+        accounts: [
+          {
+            slot: 0,
+            sip_username: 'd_dev001',
+            number: '+15550001003',
+            domain: 'example.invalid',
+            ha1: '0123456789abcdef0123456789abcdef',
+          },
+        ],
+      }), { status: 200 })
+    }
+
+    const batch = await resolveProvisioningInput(
+      'https://example.invalid/p/batch-1\nhttps://example.invalid/p/batch-2',
+      devFetcher,
+    )
+    expect(batch.failures).toEqual([])
+    expect(batch.result.accounts).toHaveLength(3)
+    expect(batch.result.accounts.every(a => a.multiplex === true)).toBe(true)
+    expect(batch.result.accounts.map(a => a.phoneNumber)).toEqual([
+      '+15550001001',
+      '+15550001002',
+      '+15550001003',
+    ])
+
+    await expect(fetchProvisioningUrl('https://example.invalid/p/consumed', devFetcher)).rejects.toThrow('该二维码已被扫描使用')
+    await expect(fetchProvisioningUrl('https://example.invalid/p/expired', devFetcher)).rejects.toThrow('配网链接已过期')
   })
 })

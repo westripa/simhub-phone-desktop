@@ -9,6 +9,7 @@ export interface ProvisionedAccountChoice {
   password?: string
   label?: string
   group?: string
+  multiplex?: boolean
 }
 
 export interface BatchResolveResult {
@@ -261,6 +262,7 @@ function parseProvisioningJson(obj: Record<string, unknown>, hintUrl?: string): 
         : typeof obj.group === 'string' && obj.group.trim()
           ? obj.group.trim()
           : ''
+      const multiplex = item.multiplex === true || obj.mode === 'device'
       if (username && domain && (ha1 || password)) {
         accounts.push({
           slot: typeof item.slot === 'number' ? item.slot : index,
@@ -273,6 +275,7 @@ function parseProvisioningJson(obj: Record<string, unknown>, hintUrl?: string): 
           ...(password ? { password } : {}),
           ...(label ? { label } : {}),
           ...(group ? { group } : {}),
+          ...(multiplex ? { multiplex: true } : {}),
         })
       }
     }
@@ -413,8 +416,23 @@ export async function fetchProvisioningUrl(
   }
 
   if (!response.ok) {
-    if (response.status === 410) throw new Error('配网链接已过期，请重新生成。')
-    if (response.status === 404) throw new Error('配网链接无效或已被撤销。')
+    if (response.status === 410 || response.status === 404) {
+      let code = ''
+      try {
+        const parsed = JSON.parse(await response.text()) as { error?: { code?: string }; code?: string }
+        code = parsed?.error?.code ?? parsed?.code ?? ''
+      } catch {
+        // Ignore non-JSON error bodies and fall back to status-based message.
+      }
+      if (response.status === 410 && code === 'PROVISIONING_CONSUMED') {
+        throw new Error('该二维码已被扫描使用，请在平台重新生成。')
+      }
+      if (code === 'PROVISIONING_EXPIRED') {
+        throw new Error('配网链接已过期，请在平台重新生成。')
+      }
+      if (response.status === 410) throw new Error('配网链接已过期，请重新生成。')
+      throw new Error('配网链接无效或已被撤销。')
+    }
     if (response.status === 403) throw new Error('访问配网链接被拒绝（需 HTTPS，或请先检查网关 allowed_origins / 授权状态）。')
     throw new Error(`拉取配网失败（HTTP ${response.status}）。`)
   }
@@ -459,7 +477,9 @@ export async function resolveProvisioningInput(
       transport ??= res.transport
       expiresAt ??= res.expiresAt
       for (const acc of res.accounts) {
-        const key = `${acc.username.trim()}@${acc.domain.trim().toLowerCase()}`
+        const base = `${acc.username.trim()}@${acc.domain.trim().toLowerCase()}`
+        const num = acc.phoneNumber?.trim()
+        const key = acc.multiplex && num ? `${base}#${num}` : base
         byKey.set(key, { ...acc, slot: byKey.has(key) ? acc.slot : byKey.size })
       }
     } catch (cause) {
