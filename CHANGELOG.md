@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+## [v0.2.2] - 2026-12-19
+
 ### 新增与优化
 - **桌面端凭据保险箱（`src-tauri/src/vault.rs`）**：Windows 走 DPAPI、macOS/Linux 走受限权限本地认证加密，应用重启自动回连且不落明文密钥，移除账号时同步清理
 - **来电风险预警标签**：支持展示网关下发的 `X-SimHub-Risk-Level` / `X-SimHub-Risk-Tag` 风险标签
