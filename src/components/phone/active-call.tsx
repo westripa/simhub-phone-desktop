@@ -6,7 +6,7 @@ import { Card, CardPanel } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
 import { formatClock } from '@/phone/format'
 import { useCallClock } from '@/phone/hooks/use-call-clock'
-import { directionLabel, phaseLabel } from '@/phone/labels'
+import { directionLabel, phaseLabel, riskLevelLabel, riskTagLabel } from '@/phone/labels'
 import type { Call } from '@/phone/types'
 
 const dtmfKeys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '*', '0', '#'] as const
@@ -87,7 +87,9 @@ export function ActiveCall({
             <div className="relative">
               <div className={cn(
                 'flex size-18 items-center justify-center rounded-full border bg-panel shadow-sm',
-                active ? 'border-primary/30 text-primary' : incoming ? 'border-warning/40 text-warning' : 'border-border text-primary',
+                call.riskLevel === 'high_risk'
+                  ? 'border-destructive/50 text-destructive'
+                  : active ? 'border-primary/30 text-primary' : incoming ? 'border-warning/40 text-warning' : 'border-border text-primary',
               )}>
                 {incoming ? <PhoneIncoming size={28} /> : active ? <AudioLines size={28} /> : <PhoneCall size={28} />}
               </div>
@@ -108,6 +110,15 @@ export function ActiveCall({
               {call.transferSource && (
                 <Badge variant="warning" size="sm" title={call.transferReason ? `AI 转人工原因：${call.transferReason}` : 'AI 智能前台转人工'}>
                   AI 转人工{call.transferReason ? ` · ${call.transferReason}` : ''}
+                </Badge>
+              )}
+              {call.riskLevel && (
+                <Badge
+                  variant={call.riskLevel === 'high_risk' ? 'error' : 'warning'}
+                  size="sm"
+                  title={call.riskTag ? `风险标记：${riskTagLabel(call.riskTag)}` : riskLevelLabel[call.riskLevel]}
+                >
+                  {riskLevelLabel[call.riskLevel]}{call.riskTag ? ` · ${riskTagLabel(call.riskTag)}` : ''}
                 </Badge>
               )}
               {muted && active && (

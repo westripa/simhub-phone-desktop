@@ -3,7 +3,8 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import type { Call, History } from '../types'
 
 export function buildIncomingAlertText(call: Call): { title: string; body: string } {
-  const title = call.transferSource === 'ai'
+  const isAITransfer = call.transferSource === 'ai' || call.transferSource === 'ai_handoff'
+  const title = isAITransfer
     ? `AI 转接来电 · ${call.peer}`
     : `来电 · ${call.peer}`
   const parts = [

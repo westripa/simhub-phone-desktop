@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { ArrowDownToLine, Headphones, History, Layers, Phone, UserRoundCog } from 'lucide-react'
+import { ArrowDownToLine, Headphones, History, Layers, MessageSquareText, Phone, UserRoundCog } from 'lucide-react'
 import { ConnectionDot } from '@/components/phone/connection-dot'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
@@ -11,6 +11,7 @@ import type { View } from './view'
 
 const views = [
   { value: 'dial', label: '拨号台', icon: Phone },
+  { value: 'sms', label: '短信', icon: MessageSquareText },
   { value: 'numbers', label: '号码管理', icon: Layers },
   { value: 'history', label: '通话记录', icon: History },
 ] as const
@@ -53,6 +54,7 @@ export function ActivityBar({
   connection,
   accountBusy,
   missedCount,
+  smsUnreadCount,
   numberCount,
   onlineCount,
   isDemo,
@@ -66,6 +68,7 @@ export function ActivityBar({
   connection: Connection
   accountBusy: boolean
   missedCount: number
+  smsUnreadCount?: number
   numberCount?: number
   onlineCount?: number
   isDemo?: boolean
@@ -82,11 +85,13 @@ export function ActivityBar({
           {views.map(item => {
             const label = item.value === 'history' && missedCount > 0
               ? `${item.label}（${missedCount} 条未接/异常）`
-              : item.value === 'numbers'
-                ? (isDemo
-                    ? `${item.label}（当前为演示模式，点击绑定 SIP 号码）`
-                    : `${item.label}（${onlineCount ?? 0}/${numberCount ?? 0} 在线）`)
-                : item.label
+              : item.value === 'sms' && (smsUnreadCount ?? 0) > 0
+                ? `${item.label}（${smsUnreadCount} 条未读）`
+                : item.value === 'numbers'
+                  ? (isDemo
+                      ? `${item.label}（当前为演示模式，点击绑定 SIP 号码）`
+                      : `${item.label}（${onlineCount ?? 0}/${numberCount ?? 0} 在线）`)
+                  : item.label
             return (
               <RailItem
                 key={item.value}
@@ -97,6 +102,9 @@ export function ActivityBar({
                 <item.icon size={19} strokeWidth={1.8} />
                 {item.value === 'history' && missedCount > 0 && view !== 'history' && (
                   <span aria-hidden="true" className="absolute right-1.5 top-1.5 size-2 rounded-full bg-destructive ring-2 ring-rail" />
+                )}
+                {item.value === 'sms' && (smsUnreadCount ?? 0) > 0 && view !== 'sms' && (
+                  <span aria-hidden="true" className="absolute right-1.5 top-1.5 size-2 rounded-full bg-primary ring-2 ring-rail" />
                 )}
                 {item.value === 'numbers' && (isDemo || (numberCount ?? 0) === 0) && view !== 'numbers' && (
                   <span aria-hidden="true" className="absolute right-1.5 top-1.5 size-2 rounded-full bg-warning ring-2 ring-rail" />

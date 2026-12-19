@@ -1,6 +1,7 @@
 export type Connection = 'offline' | 'connecting' | 'registered' | 'error'
 export type Phase = 'dialing' | 'ringing' | 'incoming' | 'answering' | 'connected' | 'ending'
 export type Outcome = 'completed' | 'cancelled' | 'rejected' | 'missed' | 'failed' | 'unknown'
+export type RiskLevel = 'warn' | 'suspect' | 'high_risk'
 
 export const DEFAULT_ACCOUNT_GROUP = '默认分组'
 
@@ -19,6 +20,7 @@ export interface Account {
   registrationExpiresSeconds?: number
   iceServers?: RTCIceServer[]
   remember?: boolean
+  multiplex?: boolean
 }
 
 export function accountDisplayNumber(account: Pick<Account, 'username' | 'phoneNumber'>): string {
@@ -31,9 +33,19 @@ export function normalizeAccountGroup(group?: string): string {
   return trimmed ? trimmed : DEFAULT_ACCOUNT_GROUP
 }
 
-export function accountKey(account: Pick<Account, 'mode' | 'username' | 'domain'>): string {
+export function accountTransportKey(account: Pick<Account, 'mode' | 'username' | 'domain'>): string {
   if (account.mode === 'demo') return 'demo'
   return `${account.username.trim()}@${account.domain.trim().toLowerCase()}`
+}
+
+export function accountKey(account: Pick<Account, 'mode' | 'username' | 'domain' | 'phoneNumber' | 'multiplex'>): string {
+  const base = accountTransportKey(account)
+  if (base === 'demo') return base
+  const num = account.phoneNumber?.trim()
+  if (account.multiplex && num) {
+    return `${base}#${num}`
+  }
+  return base
 }
 
 export const emptyAccount: Account = { mode: 'demo', server: '', domain: '', username: '', password: '' }
@@ -57,6 +69,8 @@ export interface Call {
   held?: boolean
   transferSource?: string
   transferReason?: string
+  riskLevel?: RiskLevel
+  riskTag?: string
 }
 
 export interface History extends Call {
@@ -86,13 +100,14 @@ export type Event =
 export interface Transport {
   connect(account: Account): Promise<void>
   disconnect(): Promise<void>
-  dial(number: string, meta?: { lineId?: string; ownNumber?: string }): Promise<void>
+  dial(number: string, meta?: { lineId?: string; ownNumber?: string; fromNumber?: string; accountKey?: string }): Promise<void>
   answer(): Promise<void>
   hangup(): Promise<void>
   mute(muted: boolean): void
   sendDtmf?(digit: string): Promise<void>
   setHold?(held: boolean): Promise<void>
   incoming?(meta?: { lineId?: string; ownNumber?: string }): void
+  nudgeReconnect?(): void
 }
 
 export type Emit = (event: Event) => void
@@ -122,6 +137,8 @@ export function reducePhone(state: PhoneState, event: Event): PhoneState {
         held: connected ? (event.call.held ?? prev?.held ?? state.held) : false,
         transferSource: event.call.transferSource ?? prev?.transferSource,
         transferReason: event.call.transferReason ?? prev?.transferReason,
+        riskLevel: event.call.riskLevel ?? prev?.riskLevel,
+        riskTag: event.call.riskTag ?? prev?.riskTag,
       }
       return {
         ...state,

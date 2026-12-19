@@ -6,7 +6,7 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs'
 import { cn } from '@/lib/utils'
 import { formatHistoryTime } from '@/phone/format'
-import { outcomeLabel } from '@/phone/labels'
+import { outcomeLabel, riskLevelLabel, riskTagLabel } from '@/phone/labels'
 import type { History } from '@/phone/types'
 import { runViewTransition } from '@/phone/view-transition'
 
@@ -40,6 +40,7 @@ function RecentRow({ item, disabled, ready, onSelect, onDial }: {
           <span className="block truncate font-mono text-[13px] font-medium">{item.peer}</span>
           <span className="mt-0.5 block truncate text-xs text-muted-foreground">
             {item.ownNumber ? `${item.ownNumber} · ` : ''}
+            {item.riskLevel ? `[${riskLevelLabel[item.riskLevel]}${item.riskTag ? `·${riskTagLabel(item.riskTag)}` : ''}] · ` : ''}
             {item.transferSource ? `AI转人工${item.transferReason ? `(${item.transferReason})` : ''} · ` : ''}
             {outcomeLabel[item.outcome]} · {formatHistoryTime(item.started)}
           </span>

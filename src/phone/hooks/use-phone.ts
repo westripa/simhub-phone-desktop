@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
+import { createCredentialVault, type CredentialVault } from '../credential-vault'
 import { loadAccounts } from '../profile'
 import { DemoPhone } from '../sip/demo'
 import { AccountPool, type AccountSlot, type PoolSnapshot } from '../sip/pool'
@@ -33,13 +34,19 @@ export function usePhone() {
   const audio = useRef<HTMLAudioElement>(null)
   const inputDevice = useRef('')
   const poolRef = useRef<AccountPool | null>(null)
+  const vaultRef = useRef<CredentialVault | null>(null)
   const sipModuleRef = useRef<typeof import('../sip/sip') | null>(null)
+
+  if (!vaultRef.current) {
+    vaultRef.current = createCredentialVault()
+  }
 
   if (!poolRef.current) {
     poolRef.current = new AccountPool(emit, setSnapshot, {
-      createSip: (slotEmit, isBusy) => {
+      credentialVault: vaultRef.current,
+      createSip: (slotEmit, isBusy, shouldAcceptInbound) => {
         if (sipModuleRef.current) {
-          return new sipModuleRef.current.SipPhone(slotEmit, audio.current!, () => inputDevice.current, isBusy)
+          return new sipModuleRef.current.SipPhone(slotEmit, audio.current!, () => inputDevice.current, isBusy, shouldAcceptInbound)
         }
         // Fallback lazy wrapper if createSip is invoked synchronously before prefetch resolves.
         let real: Transport | null = null
@@ -49,7 +56,7 @@ export function usePhone() {
             const mod = await import('../sip/sip')
             sipModuleRef.current = mod
             if (closed || !audio.current) return
-            real = new mod.SipPhone(slotEmit, audio.current, () => inputDevice.current, isBusy)
+            real = new mod.SipPhone(slotEmit, audio.current, () => inputDevice.current, isBusy, shouldAcceptInbound)
             await real.connect(acc)
           },
           async disconnect() { closed = true; await real?.disconnect() },
@@ -59,6 +66,7 @@ export function usePhone() {
           mute(muted) { real?.mute(muted) },
           async sendDtmf(digit) { await real?.sendDtmf?.(digit) },
           async setHold(held) { await real?.setHold?.(held) },
+          nudgeReconnect() { real?.nudgeReconnect?.() },
         }
       },
       createDemo: slotEmit => new DemoPhone(slotEmit),
@@ -67,12 +75,48 @@ export function usePhone() {
 
   useEffect(() => {
     const pool = poolRef.current!
+    const vault = vaultRef.current!
+    let cancelled = false
     const initial = pool.hydrateSaved(loadAccounts())
-    void import('../sip/sip').then(mod => { sipModuleRef.current = mod }).catch(() => {})
+    const sipModPromise = import('../sip/sip')
+      .then(mod => {
+        sipModuleRef.current = mod
+        return mod
+      })
+      .catch(() => null)
     if (initial.mode === 'demo') {
       void pool.connectDemo()
+    } else {
+      void Promise.all([vault.load().catch(() => ({})), sipModPromise]).then(([creds]) => {
+        if (cancelled) return
+        if (Object.keys(creds).length > 0) {
+          void pool.restoreCredentialsAndConnect(creds)
+        }
+      })
+    }
+
+    const onOnline = () => {
+      pool.reconnectOffline()
+    }
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden) {
+        pool.reconnectOffline()
+      }
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', onOnline)
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
     }
     return () => {
+      cancelled = true
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', onOnline)
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
       void pool.disconnectAll()
     }
   }, [])

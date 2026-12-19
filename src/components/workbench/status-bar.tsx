@@ -4,6 +4,7 @@ import type { View } from '@/components/workbench/view'
 import { cn } from '@/lib/utils'
 import { connectionLabel } from '@/phone/labels'
 import type { AccountSlot } from '@/phone/sip/pool'
+import type { SmsStreamState } from '@/phone/sms/types'
 import type { Account, Call, Connection } from '@/phone/types'
 
 const dotClass: Record<Connection, string> = {
@@ -20,6 +21,7 @@ export function StatusBar({
   call,
   held,
   view,
+  smsStreamState,
   appVersion,
   availableVersion,
   onOpenUpdate,
@@ -30,6 +32,7 @@ export function StatusBar({
   call: Call | null
   held?: boolean
   view: View
+  smsStreamState?: SmsStreamState
   appVersion?: string
   availableVersion?: string | null
   onOpenUpdate?: () => void
@@ -38,11 +41,12 @@ export function StatusBar({
   const poolSummary = account.mode === 'sip' && (accounts?.length ?? 0) > 1
     ? ` · ${onlineCount}/${accounts!.length} 号在线`
     : ''
-  const modeSummary = account.mode === 'demo'
+  const smsSummary = smsStreamState === 'live' ? ' · 短信实时' : ''
+  const modeSummary = ((account.mode === 'demo'
     ? '本地演示 · 不拨打真实电话'
     : (account.ha1 && !account.password
       ? '标准 SIP (WSS · HA1) · 凭据仅驻留内存'
-      : '标准 SIP (WSS) · 凭据仅驻留内存') + poolSummary
+      : '标准 SIP (WSS) · 凭据仅驻留内存')) + poolSummary) + smsSummary
 
   return (
     <footer className="vt-statusbar flex h-7 shrink-0 items-center gap-2.5 bg-statusbar px-3.5 text-xs text-statusbar-foreground">

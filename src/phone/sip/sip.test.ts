@@ -13,6 +13,7 @@ class Events<T> {
   fire(value: T) { this.listeners.forEach(listener => listener(value)) }
 }
 let rejected = 0
+let rejectedQueue: number[] = []
 class FakeAgent {
   static makeURI = makeURI
   static latest?: FakeAgent
@@ -38,7 +39,8 @@ class FakeRegisterer {
   constructor() { FakeRegisterer.latest = this }
   async register(options: { requestDelegate: { onReject: (response: unknown) => void } }) {
     this.registerCalls += 1
-    if (rejected) options.requestDelegate.onReject({ message: { statusCode: rejected } })
+    const code = rejectedQueue.length > 0 ? rejectedQueue.shift()! : rejected
+    if (code) options.requestDelegate.onReject({ message: { statusCode: code } })
     else this.stateChange.fire(RegistererState.Registered)
   }
 }
@@ -52,6 +54,11 @@ class FakeSession {
   infoCalls: unknown[] = []
   reinviteOptions: unknown[] = []
   rejectedStatus?: number
+  request?: {
+    callId?: string
+    getHeader?: (name: string) => string | undefined
+    to?: { uri?: { user?: string } }
+  }
   sessionDescriptionHandler = {
     localMediaStream: { getTracks: () => [this.track], getAudioTracks: () => [this.track] },
     sendDtmf: (tones: string) => {
@@ -127,7 +134,7 @@ function fixture() {
   const phone = new SipPhone(event => { state = reducePhone(state, event) }, audio, () => '')
   return { phone, state: () => state }
 }
-afterEach(() => { rejected = 0; mock.restore() })
+afterEach(() => { rejected = 0; rejectedQueue = []; mock.restore() })
 
 describe('SIP 外呼失败提示', () => {
   test.each([
@@ -356,6 +363,57 @@ describe('SIP 客户端收尾', () => {
     expect(f.state().call?.transferReason).toBe('billing_issue')
     await f.phone.disconnect()
   })
+  test('来电携带 X-SimHub-Risk-Level/Tag 时记录并在挂断后保留历史，非法风险级别被忽略', async () => {
+    const f = fixture()
+    await f.phone.connect(profile)
+    const InvitationCtor = (await import('sip.js')).Invitation as unknown as new () => FakeSession
+    const incoming = new InvitationCtor() as FakeSession & {
+      request?: { callId?: string; getHeader?: (name: string) => string | undefined; to?: { uri?: { user?: string } } }
+      remoteIdentity: { uri: { user?: string } }
+    }
+    const headers: Record<string, string> = {
+      'X-SimHub-Line-Id': 'line-1',
+      'X-SimHub-Own-Number': '+15550000100',
+      'X-SimHub-Peer-Number': '+15559990002',
+      'X-SimHub-Risk-Level': 'high_risk',
+      'X-SimHub-Risk-Tag': 'fraud_suspected',
+    }
+    incoming.request = {
+      callId: 'sip-call-risk-1',
+      getHeader: (name: string) => headers[name],
+      to: { uri: { user: '+15550000100' } },
+    }
+    incoming.remoteIdentity = { uri: { user: '+15559990002' } }
+    FakeAgent.latest?.options.delegate.onInvite?.(incoming)
+    expect(f.state().call?.riskLevel).toBe('high_risk')
+    expect(f.state().call?.riskTag).toBe('fraud_suspected')
+    incoming.transition(SessionState.Established)
+    expect(f.state().call?.riskLevel).toBe('high_risk')
+    incoming.transition(SessionState.Terminated)
+    expect(f.state().history[0]?.riskLevel).toBe('high_risk')
+    expect(f.state().history[0]?.riskTag).toBe('fraud_suspected')
+
+    const badIncoming = new InvitationCtor() as FakeSession & {
+      request?: { callId?: string; getHeader?: (name: string) => string | undefined; to?: { uri?: { user?: string } } }
+      remoteIdentity: { uri: { user?: string } }
+    }
+    badIncoming.request = {
+      callId: 'sip-call-risk-bad',
+      getHeader: (name: string) => ({
+        'X-SimHub-Line-Id': 'line-1',
+        'X-SimHub-Own-Number': '+15550000100',
+        'X-SimHub-Peer-Number': '+15559990003',
+        'X-SimHub-Risk-Level': 'bogus',
+        'X-SimHub-Risk-Tag': 'unknown_caller',
+      }[name]),
+      to: { uri: { user: '+15550000100' } },
+    }
+    badIncoming.remoteIdentity = { uri: { user: '+15559990003' } }
+    FakeAgent.latest?.options.delegate.onInvite?.(badIncoming)
+    expect(f.state().call?.riskLevel).toBeUndefined()
+    expect(f.state().call?.riskTag).toBeUndefined()
+    await f.phone.disconnect()
+  })
   test('通话中支持 RFC 4733 DTMF（含 SIP INFO 回退）与 re-INVITE 保持恢复', async () => {
     const f = fixture()
     await f.phone.connect(profile)
@@ -393,6 +451,33 @@ describe('SIP 客户端收尾', () => {
     expect(state.call).toBeNull()
     await phone.disconnect()
   })
+  test('未绑定或已清理的 X-SimHub-Own-Number 来电以 480 静默拒接', async () => {
+    let state: PhoneState = initialState
+    const seenOwn: Array<string | undefined> = []
+    const audio = { pause() {}, play: async () => {}, srcObject: null, muted: false } as unknown as HTMLAudioElement
+    const phone = new SipPhone(
+      event => { state = reducePhone(state, event) },
+      audio,
+      () => '',
+      () => false,
+      own => {
+        seenOwn.push(own)
+        return false
+      },
+    )
+    await phone.connect({ ...profile, username: 'd_dev01', phoneNumber: '+15550001001', multiplex: true })
+    const InvitationCtor = (await import('sip.js')).Invitation as unknown as new () => FakeSession
+    const incoming = new InvitationCtor()
+    incoming.request = {
+      callId: 'ghost-480-1',
+      getHeader: (name: string) => (name === 'X-SimHub-Own-Number' ? '+15550009999' : undefined),
+    }
+    FakeAgent.latest?.options.delegate.onInvite?.(incoming)
+    expect(seenOwn).toEqual(['+15550009999'])
+    expect(incoming.rejectedStatus).toBe(480)
+    expect(state.call).toBeNull()
+    await phone.disconnect()
+  })
   test('inspectSdpIceCandidates 识别仅含 .local mDNS 与可用 IPv4/TURN 候选并映射 488 提示', async () => {
     const { inspectSdpIceCandidates } = await import('./sip')
     const mdns = inspectSdpIceCandidates([
@@ -420,5 +505,89 @@ describe('SIP 客户端收尾', () => {
     FakeSession.latest.receiveRejection(488, [])
     expect(f.state().message).toContain('VPN/代理')
     await f.phone.disconnect()
+  })
+
+  test('超过 3 次连续注册失败仍继续指数退避并最终自动恢复在线', async () => {
+    rejectedQueue = [503, 503, 503, 503, 503]
+    const f = fixture()
+    const original = globalThis.setTimeout
+    const scheduledDelays: number[] = []
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((handler: () => void, delay?: number) => {
+      if (delay && delay >= 1000) scheduledDelays.push(delay)
+      return original(handler, delay && delay >= 1000 ? 5 : delay)
+    }) as typeof setTimeout)
+    try {
+      await f.phone.connect(profile)
+      expect(f.state().connection).toBe('error')
+      await Bun.sleep(100)
+      expect(f.state().connection).toBe('registered')
+      expect(scheduledDelays.length).toBeGreaterThanOrEqual(5)
+    } finally {
+      timer.mockRestore()
+      await f.phone.disconnect()
+    }
+  })
+
+  test('服务端重启期间临时 403 拒绝不会永久锁死账号，恢复后自动上线且支持网络唤醒立即重连', async () => {
+    rejectedQueue = [403, 403]
+    const f = fixture()
+    const original = globalThis.setTimeout
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((handler: () => void, delay?: number) => original(handler, delay && delay >= 1000 ? 5 : delay)) as typeof setTimeout)
+    try {
+      await f.phone.connect(profile)
+      expect(f.state().connection).toBe('error')
+      await Bun.sleep(60)
+      expect(f.state().connection).toBe('registered')
+    } finally {
+      timer.mockRestore()
+      await f.phone.disconnect()
+    }
+
+    // Repeated 403 enters slow cooldown, and nudgeReconnect() wakes it immediately when server recovers.
+    rejected = 403
+    const f2 = fixture()
+    const delays: number[] = []
+    const timer2 = spyOn(globalThis, 'setTimeout').mockImplementation(((handler: () => void, delay?: number) => {
+      if (delay && delay >= 1000) delays.push(delay)
+      // Hold slow cooldown timer pending instead of firing immediately.
+      if (delay && delay >= 60_000) return original(handler, 60_000)
+      return original(handler, delay && delay >= 1000 ? 5 : delay)
+    }) as typeof setTimeout)
+    try {
+      await f2.phone.connect(profile)
+      await Bun.sleep(60)
+      expect(f2.state().connection).toBe('error')
+      expect(delays.some(d => d >= 300_000)).toBe(true)
+
+      rejected = 0
+      f2.phone.nudgeReconnect()
+      await Bun.sleep(30)
+      expect(f2.state().connection).toBe('registered')
+    } finally {
+      timer2.mockRestore()
+      await f2.phone.disconnect()
+    }
+  })
+
+  test('通话中断网时结束当前通话为 unknown 且自动恢复 SIP 注册不永久离线', async () => {
+    const f = fixture()
+    await f.phone.connect(profile)
+    await f.phone.dial('9201')
+    FakeSession.latest.transition(SessionState.Established)
+    const firstReg = FakeRegisterer.latest
+    const original = globalThis.setTimeout
+    const timer = spyOn(globalThis, 'setTimeout').mockImplementation(((handler: () => void, delay?: number) => original(handler, delay && delay >= 1000 ? 5 : delay)) as typeof setTimeout)
+    try {
+      FakeAgent.latest?.options.delegate.onDisconnect()
+      expect(f.state().call).toBeNull()
+      expect(f.state().history[0]?.outcome).toBe('unknown')
+      expect(f.state().connection).toBe('error')
+      await Bun.sleep(50)
+      expect(FakeRegisterer.latest).not.toBe(firstReg)
+      expect(f.state().connection).toBe('registered')
+    } finally {
+      timer.mockRestore()
+      await f.phone.disconnect()
+    }
   })
 })

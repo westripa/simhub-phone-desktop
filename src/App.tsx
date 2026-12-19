@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { AccountDialog } from '@/components/account-dialog'
 import { AudioDialog } from '@/components/audio-dialog'
 import { CloseDialog } from '@/components/close-dialog'
@@ -9,6 +9,7 @@ import { DialerView } from '@/components/phone/dialer-view'
 import { HistoryView } from '@/components/phone/history-view'
 import { PhoneNotice } from '@/components/phone/phone-notice'
 import { RecentCalls } from '@/components/phone/recent-calls'
+import { SmsView } from '@/components/sms/sms-view'
 import { ActivityBar } from '@/components/workbench/activity-bar'
 import { StatusBar } from '@/components/workbench/status-bar'
 import { Titlebar } from '@/components/workbench/titlebar'
@@ -21,7 +22,8 @@ import { useDevices } from '@/phone/hooks/use-devices'
 import { usePhone } from '@/phone/hooks/use-phone'
 import { usePhoneShortcuts } from '@/phone/hooks/use-phone-shortcuts'
 import { useTheme } from '@/phone/hooks/use-theme'
-import { emptyAccount, hasAccountCredential } from '@/phone/types'
+import { useSms } from '@/phone/sms/use-sms'
+import { accountDisplayNumber, emptyAccount, hasAccountCredential } from '@/phone/types'
 import { runViewTransition } from '@/phone/view-transition'
 
 export default function App() {
@@ -48,6 +50,20 @@ export default function App() {
   const lastNumber = state.history[0]?.peer
   const missedCount = state.history.filter(item => ['missed', 'failed', 'unknown'].includes(item.outcome)).length
   const onlineCount = phone.accounts.filter(slot => slot.status === 'registered').length
+  const ownNumbers = useMemo(() => {
+    const set = new Set<string>()
+    for (const slot of phone.accounts) {
+      if (slot.account.mode === 'sip') {
+        const display = accountDisplayNumber(slot.account).trim()
+        if (display) set.add(display)
+      }
+    }
+    return [...set]
+  }, [phone.accounts])
+  const sms = useSms({
+    defaultServer: account.mode === 'sip' ? account.server : undefined,
+    ownNumbers,
+  })
 
   function switchView(next: View) {
     if (next === view) return
@@ -88,7 +104,7 @@ export default function App() {
   }
 
   usePhoneShortcuts({
-    blocked: settingsOpen || audioOpen || updateOpen || !!closeGuard.dialog || closeGuard.busy,
+    blocked: settingsOpen || audioOpen || updateOpen || !!closeGuard.dialog || closeGuard.busy || (view === 'sms' && !call),
     call,
     onDial: dial,
     onAnswer: () => { void phone.answer() },
@@ -150,6 +166,7 @@ export default function App() {
           connection={state.connection}
           accountBusy={accountBusy}
           missedCount={missedCount}
+          smsUnreadCount={sms.totalUnread}
           numberCount={phone.accounts.length}
           onlineCount={onlineCount}
           isDemo={demo}
@@ -255,6 +272,13 @@ export default function App() {
                   })
                 }}
               />
+            ) : view === 'sms' ? (
+              <SmsView
+                sms={sms}
+                inCall={!!call}
+                ready={ready}
+                onDialNumber={dialNumber}
+              />
             ) : (
               <HistoryView
                 history={state.history}
@@ -278,6 +302,7 @@ export default function App() {
         call={call}
         held={state.held}
         view={view}
+        smsStreamState={sms.streamState}
         appVersion={updater.state.currentVersion}
         availableVersion={updater.state.availableVersion}
         onOpenUpdate={() => setUpdateOpen(true)}

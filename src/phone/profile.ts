@@ -45,6 +45,7 @@ function parseStoredAccount(raw: unknown): Account | null {
     ...(typeof value.realm === 'string' && value.realm ? { realm: value.realm } : {}),
     ...(typeof value.registrationExpiresSeconds === 'number' ? { registrationExpiresSeconds: value.registrationExpiresSeconds } : {}),
     ...(iceServers ? { iceServers } : {}),
+    ...(value.multiplex === true ? { multiplex: true } : {}),
   }
   try {
     validateAccount(profile, false)
@@ -71,6 +72,7 @@ function serializeAccount(profile: Account): Record<string, unknown> {
     ...(profile.realm ? { realm: profile.realm } : {}),
     ...(profile.registrationExpiresSeconds ? { registrationExpiresSeconds: profile.registrationExpiresSeconds } : {}),
     ...(iceServers ? { iceServers } : {}),
+    ...(profile.multiplex ? { multiplex: true } : {}),
   }
 }
 

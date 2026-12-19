@@ -1,5 +1,5 @@
 import { Invitation, Inviter, Registerer, RegistererState, SessionState, UserAgent, Web, type Session } from 'sip.js'
-import { accountDisplayNumber, accountKey, mediaFailure, type Account, type Call, type Emit, type Outcome, type Transport } from '../types'
+import { accountDisplayNumber, accountKey, mediaFailure, type Account, type Call, type Emit, type Outcome, type RiskLevel, type Transport } from '../types'
 
 const statusMessage = (code: number = 0) => ({
   400: '呼叫参数无效，请核对号码格式。',
@@ -316,7 +316,19 @@ export function createGuardedSessionDescriptionHandlerFactory(
 
 // Only messages created by this adapter may reach the UI. SDK errors can
 // contain full SIP addresses or transport request details.
-class ClientFailure extends Error {}
+class ClientFailure extends Error {
+  constructor(message: string, readonly statusCode?: number) {
+    super(message)
+  }
+}
+
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 15000, 30000, 60000] as const
+const TRANSIENT_AUTH_DELAYS_MS = [3000, 10000] as const
+const AUTH_COOLDOWN_MS = 300_000
+
+function addReconnectJitter(baseMs: number): number {
+  return Math.round(baseMs * (1 + Math.random() * 0.2))
+}
 
 export class SipPhone implements Transport {
   private ua?: UserAgent
@@ -329,6 +341,8 @@ export class SipPhone implements Transport {
   private endTimer?: ReturnType<typeof setTimeout>
   private reconnectTimer?: ReturnType<typeof setTimeout>
   private reconnectAttempts = 0
+  private consecutiveAuthFailures = 0
+  private pendingReregisterAfterCall = false
   private reconnecting = false
   private sipGeneration = 0
   private muted = false
@@ -339,6 +353,7 @@ export class SipPhone implements Transport {
     private audio: HTMLAudioElement,
     private inputDevice: () => string,
     private isBusy: () => boolean = () => false,
+    private shouldAcceptInbound: (ownNumber?: string) => boolean = () => true,
   ) {}
 
   private clearReconnectTimer() {
@@ -346,23 +361,48 @@ export class SipPhone implements Transport {
     this.reconnectTimer = undefined
   }
 
-  private scheduleReconnect(message: string) {
+  private armReconnectTimer(delayMs: number) {
+    this.clearReconnectTimer()
+    const handle = setTimeout(() => {
+      this.reconnectTimer = undefined
+      void this.restart()
+    }, delayMs)
+    if (typeof handle === 'object' && handle !== null && 'unref' in handle && typeof handle.unref === 'function') {
+      handle.unref()
+    }
+    this.reconnectTimer = handle
+  }
+
+  private scheduleReconnect(message: string, keepErrorStatus = false) {
     if (this.closing || this.reconnecting || this.call) {
       if (!this.call) this.emit({ type: 'connection', status: 'error', message })
       return
     }
-    if (this.reconnectAttempts >= 3) {
-      this.emit({ type: 'connection', status: 'error', message: '自动重连失败，请手动重新连接。' })
-      return
-    }
+    const idx = Math.min(this.reconnectAttempts, RECONNECT_DELAYS_MS.length - 1)
     this.reconnectAttempts += 1
-    const delay = 1000 * 2 ** (this.reconnectAttempts - 1)
-    this.emit({ type: 'connection', status: 'connecting', message })
+    const delay = addReconnectJitter(RECONNECT_DELAYS_MS[idx])
+    if (!keepErrorStatus) {
+      this.emit({ type: 'connection', status: 'connecting', message })
+    }
+    this.armReconnectTimer(delay)
+  }
+
+  private scheduleAuthRetry() {
+    if (this.closing || this.reconnecting || this.call) return
+    this.consecutiveAuthFailures += 1
+    const baseDelay = this.consecutiveAuthFailures <= TRANSIENT_AUTH_DELAYS_MS.length
+      ? TRANSIENT_AUTH_DELAYS_MS[this.consecutiveAuthFailures - 1]
+      : AUTH_COOLDOWN_MS
+    this.armReconnectTimer(addReconnectJitter(baseDelay))
+  }
+
+  nudgeReconnect() {
+    if (this.closing || this.reconnecting || this.call || !this.account) return
+    if (!this.reconnectTimer && this.ua) return
+    this.reconnectAttempts = 0
+    this.consecutiveAuthFailures = 0
     this.clearReconnectTimer()
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = undefined
-      void this.restart()
-    }, delay)
+    void this.restart()
   }
 
   private async restart() {
@@ -380,6 +420,8 @@ export class SipPhone implements Transport {
     const gen = ++this.sipGeneration
     if (!retry) {
       this.reconnectAttempts = 0
+      this.consecutiveAuthFailures = 0
+      this.pendingReregisterAfterCall = false
       this.clearReconnectTimer()
     }
     this.account = account
@@ -419,24 +461,38 @@ export class SipPhone implements Transport {
       },
       delegate: {
         onInvite: invitation => {
-          if (this.closing || this.session || this.isBusy()) { void invitation.reject({ statusCode: 486 }).catch(() => {}); return }
+          if (this.closing) { void invitation.reject({ statusCode: 480, reasonPhrase: 'Temporarily Unavailable' }).catch(() => {}); return }
           const req = invitation.request as { callId?: string; getHeader?: (name: string) => string | undefined; to?: { uri?: { user?: string } } } | undefined
           const headerLineId = req?.getHeader?.('X-SimHub-Line-Id') || req?.getHeader?.('X-Line-Id')
           const headerOwnNumber = req?.getHeader?.('X-SimHub-Own-Number') || req?.getHeader?.('X-Own-Number')
           const headerPeerNumber = req?.getHeader?.('X-SimHub-Peer-Number') || req?.getHeader?.('X-Peer-Number')
           const headerTransfer = req?.getHeader?.('X-SimHub-Transfer')
           const headerTransferReason = req?.getHeader?.('X-SimHub-Transfer-Reason')
+          const rawRiskLevel = req?.getHeader?.('X-SimHub-Risk-Level')?.trim().toLowerCase()
+          const riskLevel: RiskLevel | undefined = rawRiskLevel === 'warn' || rawRiskLevel === 'suspect' || rawRiskLevel === 'high_risk'
+            ? rawRiskLevel
+            : undefined
+          const rawRiskTag = req?.getHeader?.('X-SimHub-Risk-Tag')?.trim().slice(0, 48)
           const headerGatewayCallId = req?.getHeader?.('X-SimHub-Call-Id')
           const toUser = req?.to?.uri?.user
-          const ownNumber = headerOwnNumber || account.phoneNumber || (toUser && toUser !== account.username ? toUser : undefined)
+          const ownNumber = headerOwnNumber
+            || (toUser && toUser !== account.username ? toUser : undefined)
+            || (!account.multiplex ? account.phoneNumber : undefined)
+          if (!this.shouldAcceptInbound(headerOwnNumber || ownNumber)) {
+            void invitation.reject({ statusCode: 480, reasonPhrase: 'Temporarily Unavailable' }).catch(() => {})
+            return
+          }
+          if (this.session || this.isBusy()) { void invitation.reject({ statusCode: 486 }).catch(() => {}); return }
           this.attach(invitation, headerPeerNumber || invitation.remoteIdentity.uri.user || '未知来电', 'incoming', {
             sipCallId: req?.callId,
             gatewayCallId: headerGatewayCallId || undefined,
             lineId: headerLineId,
             ownNumber,
-            accountKey: accountKey(account),
+            accountKey: account.multiplex ? undefined : accountKey(account),
             transferSource: headerTransfer || undefined,
             transferReason: headerTransferReason || undefined,
+            riskLevel,
+            riskTag: riskLevel && rawRiskTag ? rawRiskTag : undefined,
           })
         },
         onDisconnect: () => {
@@ -446,7 +502,8 @@ export class SipPhone implements Transport {
           const active = !!this.call
           this.finish('unknown')
           if (active) {
-            this.emit({ type: 'connection', status: 'error', message: '连接已中断，通话结果未知。请确认后再重新连接。' })
+            this.emit({ type: 'connection', status: 'error', message: '连接已中断，通话结果未知。正在后台自动恢复注册…' })
+            if (!registrationPending) this.scheduleReconnect('连接已中断，正在后台自动恢复注册…', true)
             return
           }
           if (!registrationPending) this.scheduleReconnect('连接已断开，正在自动重连…')
@@ -476,12 +533,15 @@ export class SipPhone implements Transport {
           if (this.closing || this.reconnecting || gen !== this.sipGeneration) return
           if (state === RegistererState.Registered) {
             this.reconnectAttempts = 0
+            this.consecutiveAuthFailures = 0
+            this.pendingReregisterAfterCall = false
             this.clearReconnectTimer()
             this.emit({ type: 'connection', status: 'registered' })
             finish()
           } else if (settled && state === RegistererState.Unregistered) {
             if (this.call) {
-              this.emit({ type: 'connection', status: 'error', message: '分机注册已失效，请手动重新连接。' })
+              this.pendingReregisterAfterCall = true
+              this.emit({ type: 'connection', status: 'error', message: '分机注册已失效，通话结束后将自动恢复注册。' })
               return
             }
             this.scheduleReconnect('分机注册已失效，正在自动重连…')
@@ -489,25 +549,36 @@ export class SipPhone implements Transport {
         })
         void registerer.register({
           requestDelegate: {
-            onReject: response => finish(new ClientFailure(callFailureMessage(
+            onReject: response => finish(new ClientFailure(
+              callFailureMessage(
+                response.message.statusCode,
+                response.message.getHeaders?.('Reason') ?? [],
+              ),
               response.message.statusCode,
-              response.message.getHeaders?.('Reason') ?? [],
-            ))),
+            )),
           },
         }).catch(() => finish(new ClientFailure('注册请求未完成，请检查服务器。')))
       })
     } catch (error) {
+      const statusCode = error instanceof ClientFailure ? error.statusCode : undefined
       const message = error instanceof ClientFailure ? error.message : '无法完成注册，请检查 WebSocket 地址、证书和账号凭据。'
-      const permanent = message.includes('认证失败') || message.includes('权限') || message.includes('未找到分机')
-      const shouldRetry = !this.closing && gen === this.sipGeneration && !permanent
-      if (!this.closing && gen === this.sipGeneration) {
+      const isAuthReject = statusCode === 401 || statusCode === 403 || statusCode === 407 || statusCode === 404
+      const activeAttempt = !this.closing && gen === this.sipGeneration
+      if (activeAttempt) {
         this.emit({ type: 'connection', status: 'error', message })
       }
       this.reconnecting = true
       await ua.stop().catch(() => {})
       this.ua = undefined
       this.reconnecting = false
-      if (shouldRetry) this.scheduleReconnect(message)
+      if (activeAttempt) {
+        if (isAuthReject) {
+          this.scheduleAuthRetry()
+        } else {
+          this.consecutiveAuthFailures = 0
+          this.scheduleReconnect(message, true)
+        }
+      }
     }
   }
 
@@ -515,6 +586,8 @@ export class SipPhone implements Transport {
     this.sipGeneration += 1
     this.closing = true
     this.reconnectAttempts = 0
+    this.consecutiveAuthFailures = 0
+    this.pendingReregisterAfterCall = false
     this.clearReconnectTimer()
     this.registrationCancel?.()
     await this.hangup().catch(() => {})
@@ -525,16 +598,22 @@ export class SipPhone implements Transport {
     this.emit({ type: 'connection', status: 'offline' })
   }
 
-  async dial(number: string, meta?: { lineId?: string; ownNumber?: string }) {
+  async dial(number: string, meta?: { lineId?: string; ownNumber?: string; fromNumber?: string; accountKey?: string }) {
     if (!this.ua || !this.account || this.session) return
     const uri = UserAgent.makeURI(`sip:${number}@${this.account.domain}`)
     if (!uri) return
-    const session = new Inviter(this.ua, uri, { sessionDescriptionHandlerOptions: { constraints: { audio: true, video: false } } })
+    const extraHeaders = this.account.multiplex && meta?.fromNumber
+      ? [`X-SimHub-From-Number: ${meta.fromNumber}`]
+      : undefined
+    const session = new Inviter(this.ua, uri, {
+      ...(extraHeaders ? { extraHeaders } : {}),
+      sessionDescriptionHandlerOptions: { constraints: { audio: true, video: false } },
+    })
     const sipCallId = (session.request as { callId?: string } | undefined)?.callId
     this.attach(session, number, 'outgoing', {
       ...meta,
       ownNumber: meta?.ownNumber ?? accountDisplayNumber(this.account),
-      accountKey: accountKey(this.account),
+      accountKey: meta?.accountKey ?? (!this.account.multiplex ? accountKey(this.account) : undefined),
       sipCallId,
     })
     try {
@@ -653,7 +732,7 @@ export class SipPhone implements Transport {
     }
   }
 
-  private attach(session: Session, peer: string, direction: Call['direction'], meta?: { sipCallId?: string; gatewayCallId?: string; lineId?: string; ownNumber?: string; accountKey?: string; transferSource?: string; transferReason?: string }) {
+  private attach(session: Session, peer: string, direction: Call['direction'], meta?: { sipCallId?: string; gatewayCallId?: string; lineId?: string; ownNumber?: string; accountKey?: string; transferSource?: string; transferReason?: string; riskLevel?: RiskLevel; riskTag?: string }) {
     this.session = session
     this.localEnd = undefined
     this.call = { id: crypto.randomUUID(), peer, direction, phase: direction === 'incoming' ? 'incoming' : 'dialing', started: Date.now(), ...meta }
@@ -733,5 +812,9 @@ export class SipPhone implements Transport {
     this.call = undefined
     this.session = undefined
     this.emit({ type: 'end', id: call.id, outcome, at: Date.now(), ...(reasonText ? { reasonText } : {}) })
+    if (this.pendingReregisterAfterCall && !this.closing) {
+      this.pendingReregisterAfterCall = false
+      this.scheduleReconnect('通话已结束，正在恢复分机注册…')
+    }
   }
 }

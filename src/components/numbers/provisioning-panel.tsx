@@ -105,6 +105,7 @@ export function ProvisioningPanel({
       password: choice.password ?? '',
       registrationExpiresSeconds: result.registrationExpiresSeconds ?? previous.registrationExpiresSeconds,
       remember: true,
+      multiplex: choice.multiplex,
     }))
     setManualError('')
   }
@@ -164,6 +165,7 @@ export function ProvisioningPanel({
       registrationExpiresSeconds: imported.registrationExpiresSeconds,
       iceServers: parseIceServers(iceText),
       remember: true,
+      ...(choice.multiplex ? { multiplex: true } : {}),
     }))
     try {
       for (const acc of batch) validateAccount(acc, true)
@@ -295,10 +297,10 @@ export function ProvisioningPanel({
                 </div>
 
                 <div className="grid max-h-36 gap-1.5 overflow-y-auto">
-                  {imported.accounts.map(acc => {
+                  {imported.accounts.map((acc, idx) => {
                     const display = acc.phoneNumber || acc.username
                     return (
-                      <div key={`${acc.slot}-${acc.username}`} className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-panel px-2.5 py-1.5 text-[11px]">
+                      <div key={`${acc.slot}-${acc.username}-${acc.phoneNumber ?? idx}`} className="flex items-center justify-between gap-2 rounded-md border border-border/70 bg-panel px-2.5 py-1.5 text-[11px]">
                         <div className="min-w-0">
                           <div className="truncate font-mono font-medium">{display}</div>
                           <div className="truncate text-[10px] text-muted-foreground">

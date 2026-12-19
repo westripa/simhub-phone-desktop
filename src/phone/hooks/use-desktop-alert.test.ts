@@ -43,6 +43,22 @@ describe('桌面来电通知与文本组装', () => {
     expect(text.body).toBe('打给本机：+447700900421 · 转接原因：客户要求转人工客服')
   })
 
+  test('网关真实下发的 ai_handoff 转接头同样显示 AI 转接来电标题', () => {
+    const call: Call = {
+      id: 'call-2b',
+      peer: '+12025550187',
+      ownNumber: '+447700900421',
+      direction: 'incoming',
+      phase: 'incoming',
+      started: 2,
+      transferSource: 'ai_handoff',
+      transferReason: 'billing_issue',
+    }
+    const text = buildIncomingAlertText(call)
+    expect(text.title).toBe('AI 转接来电 · +12025550187')
+    expect(text.body).toBe('打给本机：+447700900421 · 转接原因：billing_issue')
+  })
+
   test('Web Notification 权限已授予时创建通知并支持关闭清理', async () => {
     let closed = 0
     const created: { title: string; options: NotificationOptions | undefined }[] = []

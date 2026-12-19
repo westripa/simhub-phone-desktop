@@ -1,1 +1,1 @@
-export type View = 'dial' | 'numbers' | 'history'
+export type View = 'dial' | 'sms' | 'numbers' | 'history'

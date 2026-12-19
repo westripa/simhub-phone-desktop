@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod vault;
+
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -58,6 +60,9 @@ fn main() {
             wake_window,
             clear_window_attention,
             send_os_notification,
+            vault::load_sip_credentials,
+            vault::save_sip_credentials,
+            vault::clear_sip_credentials,
         ])
         .setup(|app| {
             let show_item = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;

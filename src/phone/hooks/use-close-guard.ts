@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { isTauri } from '@tauri-apps/api/core'
+import { watchDesktopExitRequests } from '../desktop/exit-listeners'
 import type { PhoneState } from '../types'
 import { notifyDesktopEvent } from './use-desktop-alert'
 
@@ -47,19 +48,12 @@ export function useCloseGuard(
     const pageHide = () => { void latest.current.disconnect() }
     window.addEventListener('beforeunload', beforeUnload)
     window.addEventListener('pagehide', pageHide)
-    let disposed = false
-    let unlisten: (() => void) | undefined
-    let unlistenQuit: (() => void) | undefined
-    if (native) void Promise.all([
-      import('@tauri-apps/api/window'),
-      import('@tauri-apps/api/event'),
-    ]).then(async ([{ getCurrentWindow }, { listen }]) => {
-      if (disposed) return
-      const win = getCurrentWindow()
-      // Destroy after the guard has approved the exit. Calling close() again from
-      // inside the close-requested handler leaves the frameless window open.
-      closeWindow.current = () => win.destroy()
-      const stop = await win.onCloseRequested(async event => {
+    const unlistenDesktop = native ? watchDesktopExitRequests({
+      onWindow: win => {
+        // Calling close() again from the close-requested handler leaves the window open.
+        closeWindow.current = () => win.destroy()
+      },
+      onClose: async (win, event) => {
         if (approved.current) return
         event.preventDefault()
         const current = latest.current.state
@@ -75,8 +69,8 @@ export function useCloseGuard(
             )
           }
         } else void closeIdleRef.current()
-      })
-      const stopQuit = await listen('simhub://quit-requested', async () => {
+      },
+      onQuit: async win => {
         const current = latest.current.state
         if (current.call) {
           await win.show().catch(() => {})
@@ -91,19 +85,11 @@ export function useCloseGuard(
         } else {
           void closeIdleRef.current()
         }
-      })
-      if (disposed) {
-        stop()
-        stopQuit()
-      } else {
-        unlisten = stop
-        unlistenQuit = stopQuit
-      }
-    }).catch(() => latest.current.notice('窗口关闭保护未能启用，请先结束通话再退出。'))
+      },
+      onError: () => latest.current.notice('窗口关闭保护未能启用，请先结束通话再退出。'),
+    }) : undefined
     return () => {
-      disposed = true
-      unlisten?.()
-      unlistenQuit?.()
+      unlistenDesktop?.()
       window.removeEventListener('beforeunload', beforeUnload)
       window.removeEventListener('pagehide', pageHide)
     }

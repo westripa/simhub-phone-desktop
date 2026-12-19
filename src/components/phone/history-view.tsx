@@ -8,7 +8,7 @@ import { Tabs, TabsList, TabsTab } from '@/components/ui/tabs'
 import { ViewHeader } from '@/components/workbench/view-header'
 import { cn } from '@/lib/utils'
 import { formatHistoryTime } from '@/phone/format'
-import { directionLabel, outcomeLabel } from '@/phone/labels'
+import { directionLabel, outcomeLabel, riskLevelLabel, riskTagLabel } from '@/phone/labels'
 import { formatDuration, type History, type Outcome } from '@/phone/types'
 import { runViewTransition } from '@/phone/view-transition'
 
@@ -59,12 +59,17 @@ function HistoryRow({ item, disabled, ready, onSelect, onDial }: {
 
         <span className="flex min-w-0 flex-col">
           <span className="truncate font-mono text-sm">{item.peer}</span>
-          {(item.ownNumber || item.transferSource) && (
+          {(item.ownNumber || item.transferSource || item.riskLevel) && (
             <span className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
               {item.ownNumber && <span className="truncate">本机号码: {item.ownNumber}</span>}
               {item.transferSource && (
                 <Badge variant="warning" size="sm">
                   AI 转人工{item.transferReason ? ` · ${item.transferReason}` : ''}
+                </Badge>
+              )}
+              {item.riskLevel && (
+                <Badge variant={item.riskLevel === 'high_risk' ? 'error' : 'warning'} size="sm">
+                  {riskLevelLabel[item.riskLevel]}{item.riskTag ? ` · ${riskTagLabel(item.riskTag)}` : ''}
                 </Badge>
               )}
             </span>

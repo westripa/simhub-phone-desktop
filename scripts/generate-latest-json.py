@@ -19,9 +19,15 @@ def find_signature(directory: Path, suffixes: Iterable[str]) -> tuple[Path, Path
     return None
 
 
-def build_manifest(directory: Path, tag: str, repo: str, notes: str) -> dict[str, object]:
+def build_manifest(
+    directory: Path,
+    tag: str,
+    repo: str,
+    notes: str,
+    base_url: str | None = None,
+) -> dict[str, object]:
     version = tag.lstrip("v")
-    base_url = f"https://github.com/{repo}/releases/download/{tag}"
+    resolved_base = (base_url or f"https://github.com/{repo}/releases/download/{tag}").rstrip("/")
     platforms: dict[str, dict[str, str]] = {}
 
     win_pair = find_signature(directory, ["-setup.exe", ".msi", ".exe"])
@@ -29,7 +35,7 @@ def build_manifest(directory: Path, tag: str, repo: str, notes: str) -> dict[str
         asset, sig = win_pair
         platforms["windows-x86_64"] = {
             "signature": sig.read_text(encoding="utf-8").strip(),
-            "url": f"{base_url}/{asset.name}",
+            "url": f"{resolved_base}/{asset.name}",
         }
 
     linux_pair = find_signature(directory, [".AppImage"])
@@ -37,7 +43,7 @@ def build_manifest(directory: Path, tag: str, repo: str, notes: str) -> dict[str
         asset, sig = linux_pair
         platforms["linux-x86_64"] = {
             "signature": sig.read_text(encoding="utf-8").strip(),
-            "url": f"{base_url}/{asset.name}",
+            "url": f"{resolved_base}/{asset.name}",
         }
 
     mac_pair = find_signature(directory, [".app.tar.gz"])
@@ -45,7 +51,7 @@ def build_manifest(directory: Path, tag: str, repo: str, notes: str) -> dict[str
         asset, sig = mac_pair
         entry = {
             "signature": sig.read_text(encoding="utf-8").strip(),
-            "url": f"{base_url}/{asset.name}",
+            "url": f"{resolved_base}/{asset.name}",
         }
         platforms["darwin-aarch64"] = entry
         platforms["darwin-x86_64"] = entry
@@ -66,12 +72,13 @@ def main() -> None:
     parser.add_argument("--dir", type=Path, required=True)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--repo", required=True)
+    parser.add_argument("--base-url", default="")
     parser.add_argument("--notes", default="")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
 
     notes = args.notes.strip() or f"SimHub Phone Desktop {args.tag}"
-    manifest = build_manifest(args.dir, args.tag, args.repo, notes)
+    manifest = build_manifest(args.dir, args.tag, args.repo, notes, base_url=args.base_url.strip() or None)
     args.output.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Generated {args.output} for {args.tag} with platforms: {sorted(manifest['platforms'])}")
 
