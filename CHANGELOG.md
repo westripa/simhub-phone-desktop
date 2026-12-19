@@ -5,15 +5,20 @@
 ## [Unreleased]
 
 ### 新增与优化
-- **设备多路复用（`device` 模式）与批量配网**：支持单条 SIP/WSS 通道承载同一设备下的多个外显号码，按 `X-SimHub-Own-Number` 精确路由呼入与 `X-SimHub-From-Number` 指定外呼主叫
 - **桌面端凭据保险箱（`src-tauri/src/vault.rs`）**：Windows 走 DPAPI、macOS/Linux 走受限权限本地认证加密，应用重启自动回连且不落明文密钥，移除账号时同步清理
-- **来电风险预警与 AI 转接标识**：支持展示网关下发的 `X-SimHub-Risk-Level` / `X-SimHub-Risk-Tag` 风险标签与 AI 转人工提示
+- **来电风险预警标签**：支持展示网关下发的 `X-SimHub-Risk-Level` / `X-SimHub-Risk-Tag` 风险标签
 - **短信工作台视图**：新增左侧短信入口、实时 SSE 订阅与验证码提取（按网关短信通道开通情况使用）
 - **国内免翻墙更新镜像支持**：支持在构建时注入国内更新镜像源并自动回退 GitHub Releases，兼容已有 Tauri 签名自动更新
 
 ### 修复
 - **拦截已清理或未绑定号码的幽灵来电**：收到呼入 `INVITE` 时在 `SipPhone` / `AccountPool` 严格校验 `X-SimHub-Own-Number` 是否命中本机已绑定号码，未命中时直接静默返回 `480 Temporarily Unavailable`，不响铃且不影响同号码其他设备接听
 - **断线重连与托盘退出加固**：修复托盘退出监听在异常路径下的泄漏风险，优化瞬时 403/断网后的指数退避自动恢复
+
+## [v0.2.1] - 2026-12-03
+
+### 新增与修复
+- 支持 `device` 设备复用模式批量配网与单通道多号路由
+- 优化号码分组列表分页展示，修复 `ai_handoff` 来电桌面提醒标题
 
 ## [v0.2.0] - 2026-11-26
 
